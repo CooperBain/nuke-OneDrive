@@ -1,22 +1,24 @@
 <#
 .SYNOPSIS
-    Detects every OneDrive install on a Windows PC. With -Remove, removes OneDrive for all users.
+    Removes OneDrive for all users on a Windows PC. With -Detect, only reports what is installed.
 
 .DESCRIPTION
     Single file with no modules or downloads. Runs on Windows PowerShell 5.1, as an admin or as
     SYSTEM (RMM, Intune). Relaunches itself in 64-bit PowerShell if started in 32-bit.
 
-    With no arguments it only detects. Leftovers are counted, but only listed with -Verbose.
+    With no arguments it REMOVES OneDrive, without asking first. It closes OneDrive, runs
+    Microsoft's own uninstallers, deletes whatever is left, then scans again to confirm. It never
+    restarts the PC.
+
+    -Detect changes nothing. Leftovers are counted, but only listed with -Verbose.
+
     It looks for:
       - Per-machine installs, per-user installs in every profile, and Store (Appx) packages
       - Leftovers: tasks, services, startup entries, registry keys, folders, shortcuts, and the
         Default profile entry that installs OneDrive for new users
 
-    -Remove closes OneDrive, runs Microsoft's own uninstallers, deletes whatever is left, then
-    scans again to confirm. It never restarts the PC.
-
     USER FILES ARE NEVER DELETED. The synced folders (C:\Users\<name>\OneDrive...) stay. Before
-    removing, check the warnings for:
+    removing, run -Detect and check the warnings for:
       - Cloud-only files: they cannot be opened from the PC once OneDrive is gone. They are
         still available on the OneDrive website.
       - Desktop/Documents/Pictures redirected into OneDrive: they keep working from the same
@@ -25,41 +27,45 @@
     Left alone: C:\Windows\...\OneDriveSetup.exe (a protected Windows file, not an install) and
     any OneDrive group policy settings.
 
-.PARAMETER Remove
-    Remove OneDrive for all users. Needs admin. Add -WhatIf to preview.
+.PARAMETER Detect
+    Only report what is installed. Changes nothing. Without this, OneDrive is removed, which
+    needs admin. Add -WhatIf instead to preview the removal.
 
 .PARAMETER BlockReinstall
-    Use with -Remove. Also sets the Windows policy that stops OneDrive being used for file
-    storage (DisableFileSyncNGSC = 1).
+    Also sets the Windows policy that stops OneDrive being used for file
+    storage (DisableFileSyncNGSC = 1). Cannot be used with -Detect.
 
 .PARAMETER Verbose
-    When detecting, list the leftovers as well as the installs.
+    With -Detect, list the leftovers as well as the installs.
 
 .OUTPUTS
-    One object per install found, plus one per leftover with -Verbose.
-    With -Remove: one per item that could not be removed, always listed.
+    One object per item that could not be removed.
+    With -Detect: one per install found, plus one per leftover with -Verbose.
 
     Exit codes:
-      0     Detect: no install found.   Remove: everything removed.
+      0     Remove: everything removed.   Detect: no install found.
       1     Detect: OneDrive is installed.
       2     Error, or some items could not be removed.
-      3010  Remove: some files are in use. Restart, then run -Remove again.
+      3010  Remove: some files are in use. Restart, then run the script again.
 
 .EXAMPLE
-    .\OneDrive-Removal.ps1
+    .\Nuke-OneDrive.ps1
 
 .EXAMPLE
-    .\OneDrive-Removal.ps1 -Verbose
+    .\Nuke-OneDrive.ps1 -WhatIf
 
 .EXAMPLE
-    .\OneDrive-Removal.ps1 -Remove -WhatIf
+    .\Nuke-OneDrive.ps1 -BlockReinstall
 
 .EXAMPLE
-    .\OneDrive-Removal.ps1 -Remove -BlockReinstall
+    .\Nuke-OneDrive.ps1 -Detect
+
+.EXAMPLE
+    .\Nuke-OneDrive.ps1 -Detect -Verbose
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [switch]$Remove,
+    [switch]$Detect,
     [switch]$BlockReinstall
 )
 
@@ -71,8 +77,13 @@ $VerbosePreference = 'SilentlyContinue'
 
 # 32-bit PowerShell (e.g. Intune's default) sees redirected folders and registry, so go 64-bit.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    if (-not $PSCommandPath) {
+        # Run straight from the web, so there is no file to relaunch
+        Write-Host 'RESULT: ERROR - Run this from 64-bit PowerShell. exit=2'
+        exit 2
+    }
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
-    if ($Remove)           { $argList += '-Remove' }
+    if ($Detect)           { $argList += '-Detect' }
     if ($BlockReinstall)   { $argList += '-BlockReinstall' }
     if ($WhatIfPreference) { $argList += '-WhatIf' }
     if ($ShowLeftovers)    { $argList += '-Verbose' }
@@ -145,7 +156,7 @@ function Mount-Hive {
     param([string]$Name, [string]$File)
     if (Test-Path -LiteralPath "$HKU\$Name") { return $Name }
     if (-not $IsAdmin -or -not (Test-Path -LiteralPath $File)) { return $null }
-    $mount = "ODR_$Name"
+    $mount = "NukeOD_$Name"
     $null = & cmd.exe /d /c "reg.exe load `"HKU\$mount`" `"$File`" >nul 2>nul"
     if ($LASTEXITCODE -ne 0) { return $null }
     $script:Mounted += $mount
@@ -390,7 +401,7 @@ function Invoke-Uninstaller {
         }
         else {
             # Signed-in user: run it in their session with a one-off scheduled task
-            $task = "ODRemoval-$([guid]::NewGuid())"
+            $task = "NukeOneDrive-$([guid]::NewGuid())"
             try {
                 $null = Register-ScheduledTask -TaskName $task `
                     -Action    (New-ScheduledTaskAction -Execute $exe -Argument $arguments) `
@@ -447,12 +458,12 @@ function Remove-Finding {
 $exitCode = 2
 $output   = @()
 try {
-    if ($Remove -and -not $IsAdmin -and -not $WhatIfPreference) { throw '-Remove needs an elevated (Run as administrator) PowerShell window.' }
-    if ($BlockReinstall -and -not $Remove) { throw '-BlockReinstall only works together with -Remove.' }
+    if (-not $Detect -and -not $IsAdmin -and -not $WhatIfPreference) { throw 'Removing OneDrive needs an elevated (Run as administrator) PowerShell window. Use -Detect to only check.' }
+    if ($BlockReinstall -and $Detect) { throw '-BlockReinstall cannot be used with -Detect.' }
     if (-not $IsAdmin) { Write-Log 'Not running as admin: other users and some system items may be missed.' WARN }
 
-    if ($Remove -and -not $WhatIfPreference) {
-        $logDir = "$env:ProgramData\OneDrive-Removal"
+    if (-not $Detect -and -not $WhatIfPreference) {
+        $logDir = "$env:ProgramData\Nuke-OneDrive"
         $null = New-Item -ItemType Directory -Path $logDir -Force
         $script:LogFile = "$logDir\Removal_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
     }
@@ -463,7 +474,7 @@ try {
     $syncFolders = @(Show-UserDataWarnings $profiles)
     foreach ($i in $installs) { Write-Log "Found $($i.Item) [$($i.User)] $($i.Version) $($i.Location)" }
 
-    if (-not $Remove) {
+    if ($Detect) {
         $output   = $(if ($ShowLeftovers) { $findings } else { $installs })
         $exitCode = [int]($installs.Count -gt 0)
         Write-Log "RESULT: $(if ($installs) { 'INSTALLED' } else { 'NOT_INSTALLED' }) - $($installs.Count) install item(s), $($findings.Count - $installs.Count) leftover(s) exit=$exitCode"
@@ -497,7 +508,7 @@ try {
         else {
             $output = @(Get-AllFindings $profiles)
             if (-not $output) { $exitCode = 0; $status = 'REMOVED' }
-            elseif (-not ($output | Where-Object Kind -ne 'Folder')) { $exitCode = 3010; $status = 'RESTART_NEEDED - files in use. Restart, then run -Remove again' }
+            elseif (-not ($output | Where-Object Kind -ne 'Folder')) { $exitCode = 3010; $status = 'RESTART_NEEDED - files in use. Restart, then run the script again' }
             else { $exitCode = 2; $status = 'INCOMPLETE' }
             Write-Log "RESULT: $status - $($output.Count) item(s) left exit=$exitCode"
             Write-Log "Log: $script:LogFile"
