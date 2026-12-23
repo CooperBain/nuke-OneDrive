@@ -1,24 +1,32 @@
 <#
 .SYNOPSIS
-    Removes OneDrive for all users on a Windows PC. With -Detect, only reports what is installed.
+    Detects OneDrive on a Windows PC. -Uninstall removes the program for all users. -Nuke removes
+    the program and everything it leaves behind.
 
 .DESCRIPTION
     Single file with no modules or downloads. Runs on Windows PowerShell 5.1, as an admin or as
     SYSTEM (RMM, Intune). Relaunches itself in 64-bit PowerShell if started in 32-bit.
 
-    With no arguments it REMOVES OneDrive, without asking first. It closes OneDrive, runs
-    Microsoft's own uninstallers, deletes whatever is left, then scans again to confirm. It never
-    restarts the PC.
+    With no arguments it only detects and changes nothing. Leftovers are counted, but only listed
+    with -Verbose.
 
-    -Detect changes nothing. Leftovers are counted, but only listed with -Verbose.
+    -Uninstall closes OneDrive, runs Microsoft's own uninstallers and removes the Store package.
+    The script itself deletes no folders, registry keys, shortcuts, tasks or services. A per-user
+    install can only be uninstalled while that user is signed in. Otherwise it is left alone and
+    reported.
+
+    -Nuke does the same, then deletes every leftover, including installs of users who are not
+    signed in.
+
+    Both start without asking, scan again to confirm, and never restart the PC.
 
     It looks for:
       - Per-machine installs, per-user installs in every profile, and Store (Appx) packages
       - Leftovers: tasks, services, startup entries, registry keys, folders, shortcuts, and the
         Default profile entry that installs OneDrive for new users
 
-    USER FILES ARE NEVER DELETED. The synced folders (C:\Users\<name>\OneDrive...) stay. Before
-    removing, run -Detect and check the warnings for:
+    USER FILES ARE NEVER DELETED, even by -Nuke. The synced folders (C:\Users\<name>\OneDrive...)
+    stay. Before removing, run with no arguments and check the warnings for:
       - Cloud-only files: they cannot be opened from the PC once OneDrive is gone. They are
         still available on the OneDrive website.
       - Desktop/Documents/Pictures redirected into OneDrive: they keep working from the same
@@ -27,45 +35,49 @@
     Left alone: C:\Windows\...\OneDriveSetup.exe (a protected Windows file, not an install) and
     any OneDrive group policy settings.
 
-.PARAMETER Detect
-    Only report what is installed. Changes nothing. Without this, OneDrive is removed, which
-    needs admin. Add -WhatIf instead to preview the removal.
+.PARAMETER Uninstall
+    Uninstall OneDrive for all users and keep the leftover files, folders and registry keys.
+    Needs admin. Add -WhatIf to preview.
+
+.PARAMETER Nuke
+    Uninstall OneDrive for all users and delete all leftovers. Needs admin. Add -WhatIf to preview.
 
 .PARAMETER BlockReinstall
-    Also sets the Windows policy that stops OneDrive being used for file
-    storage (DisableFileSyncNGSC = 1). Cannot be used with -Detect.
+    Use with -Uninstall or -Nuke. Also sets the Windows policy that stops OneDrive being used
+    for file storage (DisableFileSyncNGSC = 1).
 
 .PARAMETER Verbose
-    With -Detect, list the leftovers as well as the installs.
+    When detecting, list the leftovers as well as the installs.
 
 .OUTPUTS
-    One object per item that could not be removed.
-    With -Detect: one per install found, plus one per leftover with -Verbose.
+    One object per install found, plus one per leftover with -Verbose.
+    With -Uninstall or -Nuke: one per item that could not be removed.
 
     Exit codes:
-      0     Remove: everything removed.   Detect: no install found.
+      0     Detect: no install found.   Uninstall/Nuke: everything it targets was removed.
       1     Detect: OneDrive is installed.
       2     Error, or some items could not be removed.
-      3010  Remove: some files are in use. Restart, then run the script again.
+      3010  Uninstall/Nuke: some files are in use. Restart, then run the script again.
 
 .EXAMPLE
     .\Nuke-OneDrive.ps1
 
 .EXAMPLE
-    .\Nuke-OneDrive.ps1 -WhatIf
+    .\Nuke-OneDrive.ps1 -Verbose
 
 .EXAMPLE
-    .\Nuke-OneDrive.ps1 -BlockReinstall
+    .\Nuke-OneDrive.ps1 -Uninstall
 
 .EXAMPLE
-    .\Nuke-OneDrive.ps1 -Detect
+    .\Nuke-OneDrive.ps1 -Nuke -WhatIf
 
 .EXAMPLE
-    .\Nuke-OneDrive.ps1 -Detect -Verbose
+    .\Nuke-OneDrive.ps1 -Nuke -BlockReinstall
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [switch]$Detect,
+    [switch]$Uninstall,
+    [switch]$Nuke,
     [switch]$BlockReinstall
 )
 
@@ -83,7 +95,8 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
         exit 2
     }
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
-    if ($Detect)           { $argList += '-Detect' }
+    if ($Uninstall)        { $argList += '-Uninstall' }
+    if ($Nuke)             { $argList += '-Nuke' }
     if ($BlockReinstall)   { $argList += '-BlockReinstall' }
     if ($WhatIfPreference) { $argList += '-WhatIf' }
     if ($ShowLeftovers)    { $argList += '-Verbose' }
@@ -100,6 +113,7 @@ $WhatIfPreference = $dryRun
 $script:Cmdlet  = $PSCmdlet
 $script:LogFile = $null
 $script:Mounted = @()
+$script:Uninstalled = @()   # users whose uninstaller has been run
 $identity       = [Security.Principal.WindowsIdentity]::GetCurrent()
 $CurrentSid     = $identity.User.Value
 $IsAdmin        = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -383,13 +397,14 @@ function Invoke-Uninstaller {
     param($Finding, [string[]]$LoggedOnSids)
     if ($Finding.Uninstall -notmatch '^\s*"?(?<exe>[^"]+?\.exe)"?\s*(?<args>.*)$') { return }
     $exe = $Matches.exe; $arguments = $Matches.args
-    if (-not (Test-Path -LiteralPath $exe)) { return }
+    if (-not (Test-Path -LiteralPath $exe)) { Write-Log "Uninstaller for $($Finding.User) is missing: $exe" WARN; return }
     $isUser = [bool]$Finding.Sid
 
     # A per-user uninstaller only works as that user. It also sits in a folder the user can write
     # to, so it must never be run as SYSTEM or another admin.
     if ($isUser -and $Finding.Sid -ne $CurrentSid -and $Finding.Sid -notin $LoggedOnSids) {
-        Write-Log "$($Finding.User) is not signed in, so their files and settings will be deleted directly."
+        if ($Nuke) { Write-Log "$($Finding.User) is not signed in, so their OneDrive program and settings will be deleted directly." }
+        else { Write-Log "$($Finding.User) is not signed in, so their OneDrive cannot be uninstalled. Run this again while they are signed in." WARN }
         return
     }
     if (-not $script:Cmdlet.ShouldProcess("$exe $arguments", "Run uninstaller for $($Finding.User)")) { return }
@@ -414,6 +429,7 @@ function Invoke-Uninstaller {
             finally { Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue }
         }
         Wait-SetupExit
+        $script:Uninstalled += $Finding.User
     }
     catch { Write-Log "Uninstaller failed: $($_.Exception.Message)" WARN }
 }
@@ -457,12 +473,14 @@ function Remove-Finding {
 #region Main
 $exitCode = 2
 $output   = @()
+$removing = $Uninstall -or $Nuke
 try {
-    if (-not $Detect -and -not $IsAdmin -and -not $WhatIfPreference) { throw 'Removing OneDrive needs an elevated (Run as administrator) PowerShell window. Use -Detect to only check.' }
-    if ($BlockReinstall -and $Detect) { throw '-BlockReinstall cannot be used with -Detect.' }
+    if ($Uninstall -and $Nuke) { throw 'Use either -Uninstall or -Nuke, not both.' }
+    if ($BlockReinstall -and -not $removing) { throw '-BlockReinstall only works together with -Uninstall or -Nuke.' }
+    if ($removing -and -not $IsAdmin -and -not $WhatIfPreference) { throw '-Uninstall and -Nuke need an elevated (Run as administrator) PowerShell window.' }
     if (-not $IsAdmin) { Write-Log 'Not running as admin: other users and some system items may be missed.' WARN }
 
-    if (-not $Detect -and -not $WhatIfPreference) {
+    if ($removing -and -not $WhatIfPreference) {
         $logDir = "$env:ProgramData\Nuke-OneDrive"
         $null = New-Item -ItemType Directory -Path $logDir -Force
         $script:LogFile = "$logDir\Removal_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
@@ -474,7 +492,7 @@ try {
     $syncFolders = @(Show-UserDataWarnings $profiles)
     foreach ($i in $installs) { Write-Log "Found $($i.Item) [$($i.User)] $($i.Version) $($i.Location)" }
 
-    if ($Detect) {
+    if (-not $removing) {
         $output   = $(if ($ShowLeftovers) { $findings } else { $installs })
         $exitCode = [int]($installs.Count -gt 0)
         Write-Log "RESULT: $(if ($installs) { 'INSTALLED' } else { 'NOT_INSTALLED' }) - $($installs.Count) install item(s), $($findings.Count - $installs.Count) leftover(s) exit=$exitCode"
@@ -488,9 +506,12 @@ try {
         Stop-OneDrive
         foreach ($i in ($installs | Where-Object Uninstall)) { Invoke-Uninstaller $i $loggedOn }
 
-        # Delete whatever the uninstallers left behind
-        Stop-OneDrive
-        foreach ($f in @(Get-AllFindings $profiles)) { Remove-Finding $f $syncFolders }
+        # -Nuke deletes everything still there. -Uninstall only removes Store packages, which have
+        # no uninstaller of their own.
+        if ($Nuke) { Stop-OneDrive }
+        foreach ($f in @(Get-AllFindings $profiles)) {
+            if ($Nuke -or $f.Kind -in 'Appx', 'Provisioned') { Remove-Finding $f $syncFolders }
+        }
 
         if ($BlockReinstall) {
             $policy = "$HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive"
@@ -506,11 +527,18 @@ try {
             Write-Log 'RESULT: WHATIF - nothing was changed exit=0'
         }
         else {
-            $output = @(Get-AllFindings $profiles)
+            $after  = @(Get-AllFindings $profiles)
+            $output = @($after | Where-Object { $Nuke -or $_.Category -eq 'Install' -or $_.Kind -eq 'Provisioned' })
+            foreach ($o in $output) { Write-Log "Still there: $($o.Item) [$($o.User)] $($o.Location) $($o.Name)" WARN }
+            # Only folders left means files in use. For -Uninstall that is only true if the uninstaller
+            # ran and unregistered itself.
+            $notInUse = @($output | Where-Object {
+                $_.Kind -ne 'Folder' -or ($Uninstall -and ($_.Uninstall -or $_.User -notin $script:Uninstalled))
+            })
             if (-not $output) { $exitCode = 0; $status = 'REMOVED' }
-            elseif (-not ($output | Where-Object Kind -ne 'Folder')) { $exitCode = 3010; $status = 'RESTART_NEEDED - files in use. Restart, then run the script again' }
+            elseif (-not $notInUse) { $exitCode = 3010; $status = 'RESTART_NEEDED - files in use. Restart, then run the script again' }
             else { $exitCode = 2; $status = 'INCOMPLETE' }
-            Write-Log "RESULT: $status - $($output.Count) item(s) left exit=$exitCode"
+            Write-Log "RESULT: $status - $($output.Count) item(s) not removed, $($after.Count - $output.Count) leftover(s) kept exit=$exitCode"
             Write-Log "Log: $script:LogFile"
         }
     }
